@@ -219,6 +219,16 @@ class SandboxGateway:
         except Exception as e:
             return GatewayResponse(code=StatusCode.ERROR.code, message=str(e), data=False)
 
+    async def list_records(self) -> list[tuple[str, SandboxRecord]]:
+        """All (isolation_key, record) pairs currently known to the store.
+
+        Public passthrough so callers outside this package (e.g. a UI status
+        aggregator) don't need to reach into ``_store`` directly. Raises
+        ``NotImplementedError`` for stores that don't support listing, same
+        as the underlying ``AbstractSandboxStore.list_records``.
+        """
+        return await self._store.list_records()
+
     async def release_session(self, session_id: str, on_stop: str = "delete") -> int:
         """Release every sandbox created under ``session_id`` (e.g. when the session is discarded).
 
