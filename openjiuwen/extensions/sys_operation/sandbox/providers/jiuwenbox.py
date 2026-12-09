@@ -267,6 +267,36 @@ def _is_sandbox_not_found_error(exc: BaseException) -> bool:
     return False
 
 
+# Match jiuwenbox SandboxStateError's exec-time message, e.g.
+# "Cannot exec in sandbox '<id>': state is paused" (server/sandbox_manager.py).
+_SANDBOX_WRONG_STATE_RE = re.compile(
+    r"^\s*Cannot exec in sandbox\b.*\bstate is (?P<phase>\w+)", re.IGNORECASE
+)
+
+
+def _is_sandbox_paused_state_error(exc: BaseException) -> bool:
+    """Return True if exc is a jiuwenbox 409 for execing into a paused sandbox."""
+    if not isinstance(exc, httpx.HTTPStatusError):
+        return False
+    resp = exc.response
+    if resp is None or resp.status_code != 409:
+        return False
+    try:
+        payload = resp.json()
+    except ValueError:
+        text = resp.text or ""
+        match = _SANDBOX_WRONG_STATE_RE.match(text)
+        return bool(match) and match.group("phase").lower() == "paused"
+    if isinstance(payload, dict):
+        for key in ("error", "detail", "message"):
+            value = payload.get(key)
+            if isinstance(value, str):
+                match = _SANDBOX_WRONG_STATE_RE.match(value)
+                if match and match.group("phase").lower() == "paused":
+                    return True
+    return False
+
+
 # Match jiuwenbox process.py daemon IPC unavailable exec stderr (full message).
 _DAEMON_IPC_UNAVAILABLE_RE = re.compile(
     r"^sandbox\s+(?P<q>['\"])(?P<id>.+?)(?P=q)\s+"
@@ -425,12 +455,15 @@ class _JiuwenBoxClient:
         self,
         *,
         idle_timeout: Optional[int] = None,
+        idle_pause_timeout: Optional[int] = None,
         idle_check_interval: Optional[int] = None,
     ) -> None:
-        """PUT /api/v1/timeout with partial update semantics; no-op when both args are None."""
+        """PUT /api/v1/timeout with partial update semantics; no-op when all args are None."""
         body: dict[str, Any] = {}
         if idle_timeout is not None:
             body["idle_timeout"] = idle_timeout
+        if idle_pause_timeout is not None:
+            body["idle_pause_timeout"] = idle_pause_timeout
         if idle_check_interval is not None:
             body["idle_check_interval"] = idle_check_interval
         if not body:
@@ -445,6 +478,11 @@ class _JiuwenBoxClient:
         response = self._client.delete(f"/api/v1/sandboxes/{sandbox_id}")
         if response.status_code == 404:
             return
+        _raise_for_status(response)
+
+    def resume_sandbox(self, sandbox_id: str) -> None:
+        """POST /api/v1/sandboxes/{id}/resume; raise on failure."""
+        response = self._client.post(f"/api/v1/sandboxes/{sandbox_id}/resume")
         _raise_for_status(response)
 
     def get_sandbox(self, sandbox_id: str) -> dict[str, Any]:
@@ -631,7 +669,7 @@ class _JiuwenBoxProviderMixin:
     _recreate_lock_init: ClassVar[threading.Lock] = threading.Lock()
 
     # Dedupe PUT /api/v1/timeout per base_url across provider instances.
-    _idle_timeout_cache: ClassVar[Dict[str, Tuple[Optional[int], Optional[int]]]] = {}
+    _idle_timeout_cache: ClassVar[Dict[str, Tuple[Optional[int], Optional[int], Optional[int]]]] = {}
     _idle_timeout_cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
     _client: Optional[_JiuwenBoxClient]
@@ -718,8 +756,8 @@ class _JiuwenBoxProviderMixin:
         hook = self._launcher_extra_params().get("lifecycle_hook")
         return hook if callable(hook) else None
 
-    def _idle_timeout_from_launcher(self) -> Tuple[Optional[int], Optional[int]]:
-        """Return (idle_timeout, idle_check_interval) from launcher config."""
+    def _idle_timeout_from_launcher(self) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        """Return (idle_timeout, idle_pause_timeout, idle_check_interval) from launcher config."""
         launcher_config = (
             getattr(self.config, "launcher_config", None)
             if self.config is not None
@@ -727,46 +765,53 @@ class _JiuwenBoxProviderMixin:
         )
         idle_timeout = getattr(launcher_config, "idle_ttl_seconds", None)
         extra_params = self._launcher_extra_params()
+
+        def _as_int(raw: Any) -> Optional[int]:
+            if isinstance(raw, bool):
+                # Reject bool; bool is a subclass of int.
+                return None
+            if isinstance(raw, int):
+                return raw
+            if isinstance(raw, float):
+                return int(raw)
+            return None
+
+        raw_pause = extra_params.get("idle_pause_timeout") if isinstance(extra_params, dict) else None
+        idle_pause_timeout = _as_int(raw_pause)
         raw_check = extra_params.get("idle_check_interval") if isinstance(extra_params, dict) else None
-        idle_check_interval: Optional[int]
-        if isinstance(raw_check, bool):
-            # Reject bool; bool is a subclass of int.
-            idle_check_interval = None
-        elif isinstance(raw_check, int):
-            idle_check_interval = raw_check
-        elif isinstance(raw_check, float):
-            idle_check_interval = int(raw_check)
-        else:
-            idle_check_interval = None
-        return idle_timeout, idle_check_interval
+        idle_check_interval = _as_int(raw_check)
+        return idle_timeout, idle_pause_timeout, idle_check_interval
 
     def _configure_server_idle_timeout(self) -> None:
         """Write idle reaper settings to jiuwenbox root policy; failures are logged only."""
-        idle_timeout, idle_check_interval = self._idle_timeout_from_launcher()
-        if idle_timeout is None and idle_check_interval is None:
+        idle_timeout, idle_pause_timeout, idle_check_interval = self._idle_timeout_from_launcher()
+        if idle_timeout is None and idle_pause_timeout is None and idle_check_interval is None:
             return
         base_url = _endpoint_value(self.endpoint, self.config, "base_url")
         cache_key = str(base_url).rstrip("/") if base_url else ""
-        target = (idle_timeout, idle_check_interval)
+        target = (idle_timeout, idle_pause_timeout, idle_check_interval)
         with self._idle_timeout_cache_lock:
             if self._idle_timeout_cache.get(cache_key) == target:
                 return
         try:
             self._get_client().set_idle_timeout(
                 idle_timeout=idle_timeout,
+                idle_pause_timeout=idle_pause_timeout,
                 idle_check_interval=idle_check_interval,
             )
             logger.info(
                 "[jiuwenbox] PUT /api/v1/timeout: idle_timeout=%s "
-                "idle_check_interval=%s",
+                "idle_pause_timeout=%s idle_check_interval=%s",
                 idle_timeout,
+                idle_pause_timeout,
                 idle_check_interval,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[jiuwenbox] PUT /api/v1/timeout failed (idle_timeout=%s, "
-                "idle_check_interval=%s): %s",
+                "idle_pause_timeout=%s, idle_check_interval=%s): %s",
                 idle_timeout,
+                idle_pause_timeout,
                 idle_check_interval,
                 exc,
             )
@@ -927,6 +972,26 @@ class _JiuwenBoxProviderMixin:
                     cls._recreate_lock = asyncio.Lock()
         return cls._recreate_lock
 
+    async def _run_op_with_resume_retry(self, op: Callable[[str], _T], sandbox_id: str) -> _T:
+        """Run op once; on a paused-state 409, resume the sandbox and retry op once.
+
+        Any other error (including a second failure after resume, e.g. a race
+        where the sandbox was deleted between the check and the resume call)
+        propagates unchanged so the caller's existing 404/recreate handling
+        takes over on its next iteration.
+        """
+        try:
+            return await asyncio.to_thread(op, sandbox_id)
+        except httpx.HTTPStatusError as exc:
+            if not _is_sandbox_paused_state_error(exc):
+                raise
+            logger.info(
+                "[jiuwenbox] sandbox %s is paused; resuming before retry",
+                sandbox_id,
+            )
+            await asyncio.to_thread(self._get_client().resume_sandbox, sandbox_id)
+            return await asyncio.to_thread(op, sandbox_id)
+
     async def _execute_with_sandbox_retry(self, op: Callable[[str], _T]) -> _T:
         """Run op with auto sandbox recreate on sandbox-not-found 404."""
         max_retries = _resolve_recreate_retries()
@@ -953,7 +1018,7 @@ class _JiuwenBoxProviderMixin:
                     )
                     continue
             try:
-                return await asyncio.to_thread(op, sandbox_id)
+                return await self._run_op_with_resume_retry(op, sandbox_id)
             except httpx.HTTPStatusError as exc:
                 if not _is_sandbox_not_found_error(exc):
                     raise
@@ -1046,7 +1111,7 @@ class _JiuwenBoxProviderMixin:
                     continue
 
             try:
-                result = await asyncio.to_thread(sandbox_op, sandbox_id)
+                result = await self._run_op_with_resume_retry(sandbox_op, sandbox_id)
                 if _is_sandbox_exec_delivered(result, sandbox_id=sandbox_id):
                     return result, None
                 last_error = str(result.get("stderr") or "sandbox exec not delivered")
